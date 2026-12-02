@@ -241,8 +241,40 @@ build_target() {
     fi
 
     # We always need to re-evaluate dependencies because BBG is injected unconditionally
+
+    # ----------------------------------------------------
+    # Linux Namespaces configuration (Docker / Pterodactyl)
+    # ----------------------------------------------------
+    echo "[*] Enabling namespaces required by Docker..."
+
+    scripts/config --file "${OUT_DIR}/.config" \
+        -e NAMESPACES \
+        -e PID_NS \
+        -e USER_NS \
+        -e UTS_NS \
+        -e IPC_NS \
+        -e NET_NS
+
+    # Re-evaluate dependencies
     echo "[*] Updating config (make olddefconfig)..."
     make "${MAKE_OPTS[@]}" olddefconfig
+
+    # Verify final configuration
+    echo "[*] Checking namespace configuration..."
+
+    grep -E '^CONFIG_(NAMESPACES|PID_NS|USER_NS|UTS_NS|IPC_NS|NET_NS)=' "${OUT_DIR}/.config" || true
+
+    if ! grep -q '^CONFIG_PID_NS=y$' "${OUT_DIR}/.config"; then
+        echo "[!] ERROR: CONFIG_PID_NS is not enabled!"
+        exit 1
+    fi
+
+    if ! grep -q '^CONFIG_USER_NS=y$' "${OUT_DIR}/.config"; then
+        echo "[!] ERROR: CONFIG_USER_NS is not enabled!"
+        exit 1
+    fi
+
+    echo "[+] Required namespaces successfully enabled!"
 
     # ----------------------------------------------------
     # Compilation
