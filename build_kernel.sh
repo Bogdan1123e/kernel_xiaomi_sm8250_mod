@@ -8,25 +8,32 @@ set -e
 # ==========================================
 if [ -z "$1" ]; then
     echo "[!] Error: No device specified."
-    echo "Usage: $0 <device_name> [ksu] [miui|aosp]"
-    echo "Example: $0 lmi"
-    echo "         $0 lmi ksu"
-    echo "         $0 lmi ksu miui"
-    echo "         $0 lmi aosp"
+    echo "Usage: $0 <device_name> [ksu] [bbg] [nons] [miui|aosp]"
+    echo "  ksu   - enable KernelSU (ReSukiSU + SuSFS)"
+    echo "  bbg   - enable Baseband-guard (off by default)"
+    echo "  nons  - do NOT add Docker namespaces/cgroups (baseline test build)"
+    echo "  miui|aosp - build only that variant (default: both)"
+    echo "Env: DEFCONFIG=<name> overrides <device>_defconfig"
+    echo "Example: $0 apollo aosp nons    # baseline, check that the kernel boots"
+    echo "         $0 apollo aosp         # with Docker options"
     exit 1
 fi
 
 DEVICE_NAME="$1"
-DEFCONFIG="${DEVICE_NAME}_defconfig"
+DEFCONFIG="${DEFCONFIG:-${DEVICE_NAME}_defconfig}"
 DEFCONFIG_PATH="arch/arm64/configs/${DEFCONFIG}"
 
 if [ ! -f "$DEFCONFIG_PATH" ]; then
     echo "[!] Error: Defconfig not found at $DEFCONFIG_PATH"
-    echo "[!] Please verify the device name and try again."
+    echo "[!] Available configs matching device:"
+    ls arch/arm64/configs | grep -i "${DEVICE_NAME}" || true
+    echo "[!] Use: DEFCONFIG=<name> $0 $DEVICE_NAME ..."
     exit 1
 fi
 
 ENABLE_KSU=0
+ENABLE_BBG=0
+ENABLE_NS=1
 TARGET_OS="both"
 
 shift
@@ -34,6 +41,8 @@ shift
 for arg in "$@"; do
     case "$arg" in
         ksu) ENABLE_KSU=1 ;;
+        bbg) ENABLE_BBG=1 ;;
+        nons) ENABLE_NS=0 ;;
         miui) TARGET_OS="miui" ;;
         aosp) TARGET_OS="aosp" ;;
     esac
@@ -68,6 +77,18 @@ clang --version || { echo "[!] Clang not found at ${TOOLCHAIN_BIN}. Please check
 echo "[*] Setting up ccache in $CCACHE_DIR..."
 mkdir -p "$CCACHE_DIR"
 
+# Restore patched DTS if the build fails midway (MIUI variant)
+ACTIVE_DTS_SOURCE=""
+ACTIVE_DTS_BACKUP=""
+restore_dts_on_exit() {
+    if [ -n "$ACTIVE_DTS_BACKUP" ] && [ -d "$ACTIVE_DTS_BACKUP" ]; then
+        echo "[*] Restoring DTS backup after interruption..."
+        rm -rf "$ACTIVE_DTS_SOURCE"
+        mv "$ACTIVE_DTS_BACKUP" "$ACTIVE_DTS_SOURCE"
+    fi
+}
+trap restore_dts_on_exit EXIT
+
 # ==========================================
 # KernelSU Setup
 # ==========================================
@@ -81,18 +102,22 @@ if [ "$ENABLE_KSU" -eq 1 ]; then
 fi
 
 # ==========================================
-# Baseband-guard Setup
+# Baseband-guard Setup (optional)
 # ==========================================
-echo "==========================================="
-echo " [*] Initializing Baseband-guard Setup"
-echo "==========================================="
-echo "[*] Downloading and running Baseband-guard remote setup script..."
-wget -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
+if [ "$ENABLE_BBG" -eq 1 ]; then
+    echo "==========================================="
+    echo " [*] Initializing Baseband-guard Setup"
+    echo "==========================================="
+    echo "[*] Downloading and running Baseband-guard remote setup script..."
+    wget -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
 
-echo "[*] Patching security/Kconfig for baseband_guard..."
-sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
-echo "[+] Baseband-guard setup finished."
-echo "==========================================="
+    echo "[*] Patching security/Kconfig for baseband_guard..."
+    sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
+    echo "[+] Baseband-guard setup finished."
+    echo "==========================================="
+else
+    echo "[*] Baseband-guard skipped (pass 'bbg' to enable)."
+fi
 
 # ==========================================
 # AnyKernel3 Setup
@@ -140,6 +165,8 @@ build_target() {
     if [ "$OS_TYPE" == "miui" ]; then
         echo "[*] Applying MIUI DTS patches..."
         cp -a "${DTS_SOURCE}" "${DTS_BACKUP}"
+        ACTIVE_DTS_SOURCE="${DTS_SOURCE}"
+        ACTIVE_DTS_BACKUP="${DTS_BACKUP}"
         
         # Apply MIUI specific sed patches to dts
         sed -i 's/<154>/<1537>/g' ${DTS_SOURCE}/dsi-panel-j1s* || true
@@ -197,9 +224,11 @@ build_target() {
     # Configuration tweaks
     # ----------------------------------------------------
     
-    # 1. Baseband-guard configuration (Always applied)
-    echo "[*] Injecting Baseband-guard configuration..."
-    scripts/config --file "${OUT_DIR}/.config" -e BBG
+    # 1. Baseband-guard configuration (only if enabled)
+    if [ "$ENABLE_BBG" -eq 1 ]; then
+        echo "[*] Injecting Baseband-guard configuration..."
+        scripts/config --file "${OUT_DIR}/.config" -e BBG
+    fi
 
     # 2. KernelSU configurations
     if [ "$ENABLE_KSU" -eq 1 ]; then
@@ -240,41 +269,59 @@ build_target() {
             -d REKERNEL_NETWORK
     fi
 
-    # We always need to re-evaluate dependencies because BBG is injected unconditionally
-
     # ----------------------------------------------------
-    # Linux Namespaces configuration (Docker / Pterodactyl)
+    # Docker / Pterodactyl options (namespaces, cgroups, net)
+    # Skip with the 'nons' argument for a baseline boot test.
     # ----------------------------------------------------
-    echo "[*] Enabling namespaces required by Docker..."
+    if [ "$ENABLE_NS" -eq 1 ]; then
+        echo "[*] Enabling namespaces and options required by Docker..."
 
-    scripts/config --file "${OUT_DIR}/.config" \
-        -e NAMESPACES \
-        -e PID_NS \
-        -e USER_NS \
-        -e UTS_NS \
-        -e IPC_NS \
-        -e NET_NS
+        scripts/config --file "${OUT_DIR}/.config" \
+            -e NAMESPACES \
+            -e SYSVIPC \
+            -e POSIX_MQUEUE \
+            -e PID_NS \
+            -e USER_NS \
+            -e UTS_NS \
+            -e IPC_NS \
+            -e NET_NS \
+            -e CGROUPS \
+            -e CGROUP_PIDS \
+            -e CGROUP_DEVICE \
+            -e CGROUP_PERF \
+            -e CGROUP_HUGETLB \
+            -e BRIDGE_NETFILTER \
+            -e NETFILTER_XT_MATCH_ADDRTYPE \
+            -e VLAN_8021Q \
+            -e MACVLAN \
+            -e KEYS
+    else
+        echo "[*] 'nons' set: building baseline WITHOUT Docker options."
+    fi
 
     # Re-evaluate dependencies
     echo "[*] Updating config (make olddefconfig)..."
     make "${MAKE_OPTS[@]}" olddefconfig
 
     # Verify final configuration
-    echo "[*] Checking namespace configuration..."
-
-    grep -E '^CONFIG_(NAMESPACES|PID_NS|USER_NS|UTS_NS|IPC_NS|NET_NS)=' "${OUT_DIR}/.config" || true
-
-    if ! grep -q '^CONFIG_PID_NS=y$' "${OUT_DIR}/.config"; then
-        echo "[!] ERROR: CONFIG_PID_NS is not enabled!"
-        exit 1
+    if [ "$ENABLE_NS" -eq 1 ]; then
+        echo "[*] Checking Docker-related configuration..."
+        local MISSING=0
+        for opt in NAMESPACES SYSVIPC POSIX_MQUEUE PID_NS USER_NS UTS_NS IPC_NS NET_NS \
+                   CGROUP_PIDS CGROUP_DEVICE BRIDGE_NETFILTER VLAN_8021Q MACVLAN KEYS; do
+            if grep -q "^CONFIG_${opt}=y$" "${OUT_DIR}/.config"; then
+                echo "    [ok] ${opt}"
+            else
+                echo "    [!!] ${opt} is NOT enabled"
+                MISSING=1
+            fi
+        done
+        if [ "$MISSING" -eq 1 ]; then
+            echo "[!] ERROR: some required options were dropped by olddefconfig (dependencies)."
+            exit 1
+        fi
+        echo "[+] Required options successfully enabled!"
     fi
-
-    if ! grep -q '^CONFIG_USER_NS=y$' "${OUT_DIR}/.config"; then
-        echo "[!] ERROR: CONFIG_USER_NS is not enabled!"
-        exit 1
-    fi
-
-    echo "[+] Required namespaces successfully enabled!"
 
     # ----------------------------------------------------
     # Compilation
@@ -287,12 +334,17 @@ build_target() {
         echo "[*] Restoring DTS backups..."
         rm -rf "${DTS_SOURCE}"
         mv "${DTS_BACKUP}" "${DTS_SOURCE}"
+        ACTIVE_DTS_SOURCE=""
+        ACTIVE_DTS_BACKUP=""
     fi
 
     echo "==========================================="
     if [ -f "${OUT_DIR}/arch/arm64/boot/Image" ]; then
         echo "[+] $OS_TYPE Build Successful!"
         echo "[+] Kernel Image path: ${OUT_DIR}/arch/arm64/boot/Image"
+
+        # Keep the final .config next to the zip for debugging
+        cp "${OUT_DIR}/.config" "${KERNEL_DIR}/final_config_${OS_TYPE}.txt"
         
         echo "[*] Generating dtb..."
         find "${OUT_DIR}/arch/arm64/boot/dts" -name '*.dtb' -exec cat {} + > "${OUT_DIR}/arch/arm64/boot/dtb"
@@ -314,9 +366,13 @@ build_target() {
         if [ "$ENABLE_KSU" -eq 1 ]; then
             KSU_ZIP_STR="ReSukiSU-SuSFS"
         fi
+        local NS_STR="Docker"
+        if [ "$ENABLE_NS" -eq 0 ]; then
+            NS_STR="Baseline"
+        fi
         local GIT_COMMIT_ID=$(git rev-parse --short=8 HEAD 2>/dev/null || echo "unknown")
         local OS_UPPER=$(echo "$OS_TYPE" | tr '[:lower:]' '[:upper:]')
-        local ZIP_FILENAME="APTKernel_${OS_UPPER}_${DEVICE_NAME}_${KSU_ZIP_STR}_$(date +'%Y%m%d_%H%M%S')_anykernel3_${GIT_COMMIT_ID}.zip"
+        local ZIP_FILENAME="APTKernel_${OS_UPPER}_${DEVICE_NAME}_${NS_STR}_${KSU_ZIP_STR}_$(date +'%Y%m%d_%H%M%S')_anykernel3_${GIT_COMMIT_ID}.zip"
         
         echo "[*] Zipping $ZIP_FILENAME ..."
         pushd anykernel > /dev/null
